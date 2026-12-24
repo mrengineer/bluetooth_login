@@ -17,7 +17,7 @@ from gi.repository import Adw, Gio, GLib, Gtk
 from bluetooth_login import ADDRESS, valid_local_session, ANSI
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '0.1.1'
+VERSION = '0.1.2'
 MODES = ('BLE-маяк • диагностика', 'Спаренное устройство')
 MARKER = 'X-Bluetooth-Login-Owned=true'
 
@@ -41,7 +41,7 @@ def make_command(mode, ident, grace, active_lock, session):
     if mode in (MODES[0], 'BLE маяк (тест)'):
         if active_lock:
             raise ValueError('Блокировка по BLE-маяку пока отключена: сначала проверяем устойчивость.')
-        return [sys.executable, str(ROOT / 'beacon_probe.py'), '--uuid', str(uuid.UUID(ident)), '--seconds', '30', '--live']
+        return [sys.executable, str(ROOT / 'beacon_probe.py'), '--uuid', str(uuid.UUID(ident)), '--continuous']
     if not ADDRESS.fullmatch(ident):
         raise ValueError('Введите адрес спаренного Bluetooth-устройства.')
     if not 5 <= grace <= 300:
@@ -72,6 +72,36 @@ def paired_devices():
     except (OSError, subprocess.TimeoutExpired):
         pass
     return []
+
+
+def settings_path(config_home=None):
+    return Path(config_home or os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'bluetooth-login' / 'settings.json'
+
+
+def load_settings(config_home=None):
+    try:
+        data = json.loads(settings_path(config_home).read_text(encoding='utf-8'))
+        mode = data.get('mode')
+        ident = data.get('ident', '')
+        if mode == MODES[0]:
+            ident = str(uuid.UUID(ident))
+        elif mode != MODES[1] or not ADDRESS.fullmatch(ident):
+            return {}
+        return {'mode': mode, 'ident': ident}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def save_settings(mode, ident, config_home=None):
+    path = settings_path(config_home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.settings-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump({'mode': mode, 'ident': ident}, stream)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
 
 
 def autostart_path(config_home=None):
@@ -176,6 +206,23 @@ class App:
         self.update_mode()
         window.connect('close-request', self.close)
         self.timer = GLib.timeout_add(100, self.drain)
+        saved = load_settings()
+        if saved:
+            if saved['mode'] == MODES[0]:
+                self.ident.set_text(saved['ident'])
+                GLib.idle_add(self.restore_observation)
+            else:
+                self.mode.set_selected(1)
+                for i, (address, _) in enumerate(self.devices):
+                    if address == saved['ident']:
+                        self.device_pick.set_selected(i)
+                        GLib.idle_add(self.restore_observation)
+                        break
+
+    def restore_observation(self):
+        self.active_lock.set_active(False)
+        self.start()
+        return False
 
     def mode_name(self):
         return MODES[self.mode.get_selected()]
@@ -201,7 +248,7 @@ class App:
         if beacon: self.active_lock.set_active(False)
         self.active_lock.set_sensitive(not beacon)
         self.grace.set_sensitive(not beacon)
-        self.start_button.set_label('Начать проверку' if beacon else 'Начать наблюдение')
+        self.start_button.set_label('Начать наблюдение')
 
     def change_autostart(self, *_):
         if getattr(self, '_autostart_reverting', False): return
@@ -226,7 +273,8 @@ class App:
                     raise ValueError('Выберите спаренное устройство в списке.')
                 ident = self.devices[i][0]
             cmd = make_command(mode, ident, self.grace.get_value(), locking, resolve_session() if locking else '')
-        except ValueError as exc:
+            save_settings(mode, ident)
+        except (ValueError, OSError) as exc:
             self.status.set_label(str(exc)); return
         if locking:
             dialog = Adw.MessageDialog.new(self.window, 'Включить автоблокировку?', 'Экран будет блокироваться при уходе. Разблокировка останется штатной.')
@@ -244,6 +292,7 @@ class App:
             self.status.set_label(str(exc)); return
         self.active_mode = mode
         self.start_button.set_sensitive(False);self.stop_button.set_sensitive(True)
+        self.mode.set_sensitive(False);self.ident.set_sensitive(False);self.device_pick.set_sensitive(False)
         self.status.set_label('Проверяем…');self.rssi.set_label('RSSI —')
         threading.Thread(target=self.worker, args=(self.process,), daemon=True).start()
 
@@ -258,6 +307,7 @@ class App:
                 if kind == 'done':
                     self.process = None
                     self.start_button.set_sensitive(True);self.stop_button.set_sensitive(False)
+                    self.mode.set_sensitive(True);self.ident.set_sensitive(True);self.device_pick.set_sensitive(True)
                 elif self.active_mode == MODES[0]:
                     try:
                         result = json.loads(value)
@@ -265,7 +315,9 @@ class App:
                             trend = {'approaching': 'приближение', 'departing': 'удаление', 'stable': 'стабильно', 'insufficient': 'мало измерений'}.get(result.get('direction'), 'мало измерений')
                             self.status.set_label(f"Маяк обнаружен · {result['fresh_reports']} свежих событий · {trend}")
                             self.rssi.set_label(f"RSSI {result['last_rssi_dbm']} dBm")
-                        elif result['state'] == 'not_observed': self.status.set_label('Нет свежих сообщений за окно проверки')
+                        elif result['state'] == 'not_observed':
+                            self.status.set_label('Нет свежих RSSI · положение неизвестно')
+                            self.rssi.set_label('RSSI —')
                         else: self.status.set_label('Ошибка: ' + result.get('reason', ''))
                     except (ValueError, KeyError): self.status.set_label(value)
                 else: self.status.set_label(value)

@@ -50,3 +50,16 @@ class PairedDeviceTests(unittest.TestCase):
             'Device invalid Phone\n'
             'Device 00:11:22:33:44:55 Мои часы\n'),
             [('00:11:22:33:44:55', 'Мои часы'), ('00:11:22:33:44:56', 'Мои часы')])
+
+
+class SettingsTests(unittest.TestCase):
+    def test_save_restore_only_observation(self):
+        import tempfile
+        from bluetooth_login_gui import save_settings, load_settings, MODES, make_command
+        with tempfile.TemporaryDirectory() as tmp:
+            ident = '12345678-1234-4234-8234-123456789abc'
+            save_settings(MODES[0], ident, tmp)
+            self.assertEqual(load_settings(tmp), {'mode': MODES[0], 'ident': ident})
+            cmd = make_command(MODES[0], ident, 20, False, '')
+            self.assertIn('--continuous', cmd)
+            self.assertNotIn('--lock', cmd)

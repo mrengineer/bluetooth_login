@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import json
 import uuid
 import time
+import signal
 from statistics import median
 
 
@@ -42,7 +43,7 @@ def direction(samples):
     return 'stable'
 
 
-def probe(target, seconds, live=False):
+def probe(target, seconds, live=False, continuous=False):
     import dbus
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
@@ -59,14 +60,25 @@ def probe(target, seconds, live=False):
         state.identify(path, interfaces.get('org.bluez.Device1', {}))  # cached identity only; no cached RSSI
     loop = GLib.MainLoop()
     samples = []
+    total = 0
     def report(previous):
+        nonlocal total
         if len(state.readings) > previous:
-            samples.append((time.monotonic(), state.readings[-1]))
-            if live:
-                recent = [v for v in samples if samples[-1][0] - v[0] <= 8]
-                print(json.dumps({'state': 'observed', 'fresh_reports': len(state.readings),
-                    'last_rssi_dbm': samples[-1][1], 'direction': direction(recent)}), flush=True)
+            total += 1
+            now = time.monotonic()
+            samples.append((now, state.readings[-1]))
+            samples[:] = [v for v in samples if now - v[0] <= 8]
+            if len(state.readings) > 256:
+                del state.readings[:-256]
+            if live or continuous:
+                print(json.dumps({'state': 'observed', 'fresh_reports': total,
+                    'last_rssi_dbm': samples[-1][1], 'direction': direction(samples)}), flush=True)
 
+    def heartbeat():
+        if not samples or time.monotonic() - samples[-1][0] > 5:
+            print(json.dumps({'state': 'not_observed', 'fresh_reports': total,
+                'last_rssi_dbm': None, 'direction': 'insufficient'}), flush=True)
+        return True
 
     def added(path, interfaces):
         if 'org.bluez.Device1' in interfaces:
@@ -89,7 +101,12 @@ def probe(target, seconds, live=False):
         adapter.SetDiscoveryFilter(dbus.Dictionary({'UUIDs': dbus.Array([target], signature='s'), 'Transport': dbus.String('le'), 'DuplicateData': dbus.Boolean(True)}, signature='sv'))
         adapter.StartDiscovery()
         started = True
-        GLib.timeout_add(round(seconds * 1000), lambda: (loop.quit(), False)[1])
+        if continuous:
+            GLib.timeout_add(1000, heartbeat)
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: (loop.quit(), False)[1])
+        else:
+            GLib.timeout_add(round(seconds * 1000), lambda: (loop.quit(), False)[1])
         loop.run()
     finally:
         try:
@@ -108,6 +125,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--uuid', required=True, help='Your own test advertiser service UUID (128-bit)')
     p.add_argument('--seconds', type=float, default=6.0)
+    p.add_argument('--continuous', action='store_true', help='Monitor until explicitly stopped')
     p.add_argument('--live', action='store_true', help='Show diagnostic fresh events')
     a = p.parse_args(argv)
     try:
@@ -117,7 +135,8 @@ def main(argv=None):
     if not 2 <= a.seconds <= 30:
         p.error('--seconds must be 2–30')
     try:
-        print(json.dumps(probe(target, a.seconds, a.live)), flush=True)
+        result = probe(target, a.seconds, a.live, a.continuous)
+        if not a.continuous: print(json.dumps(result), flush=True)
     except Exception as e:
         print(json.dumps({'state': 'error', 'reason': str(e)}), flush=True)
         return 1
