@@ -39,3 +39,14 @@ class AutostartTests(unittest.TestCase):
             autostart_path(root).write_text('unrelated')
             with self.assertRaises(ValueError): set_autostart(True, root, launcher)
             self.assertEqual(autostart_path(root).read_text(), 'unrelated')
+
+
+class PairedDeviceTests(unittest.TestCase):
+    def test_names_and_unique_addresses(self):
+        from bluetooth_login_gui import parse_paired_devices
+        self.assertEqual(parse_paired_devices(
+            'Device 00:11:22:33:44:55 Мои часы\n'
+            'Device 00:11:22:33:44:56 Мои часы\n'
+            'Device invalid Phone\n'
+            'Device 00:11:22:33:44:55 Мои часы\n'),
+            [('00:11:22:33:44:55', 'Мои часы'), ('00:11:22:33:44:56', 'Мои часы')])

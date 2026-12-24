@@ -4,6 +4,8 @@ import argparse
 from dataclasses import dataclass, field
 import json
 import uuid
+import time
+from statistics import median
 
 
 @dataclass
@@ -26,7 +28,21 @@ class FreshBeacon:
             self.readings.append(int(properties['RSSI']))
 
 
-def probe(target, seconds):
+def direction(samples):
+    """Diagnostic only: fresh timestamped samples, not an authentication decision."""
+    if len(samples) < 4 or samples[-1][0] - samples[0][0] < 2.0:
+        return 'insufficient'
+    if any(b[0] - a[0] > 3.0 for a, b in zip(samples, samples[1:])):
+        return 'insufficient'
+    change = median(v for _, v in samples[-2:]) - median(v for _, v in samples[:2])
+    if change >= 8:
+        return 'approaching'
+    if change <= -8:
+        return 'departing'
+    return 'stable'
+
+
+def probe(target, seconds, live=False):
     import dbus
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
@@ -42,14 +58,27 @@ def probe(target, seconds):
     for path, interfaces in objects.items():
         state.identify(path, interfaces.get('org.bluez.Device1', {}))  # cached identity only; no cached RSSI
     loop = GLib.MainLoop()
+    samples = []
+    def report(previous):
+        if len(state.readings) > previous:
+            samples.append((time.monotonic(), state.readings[-1]))
+            if live:
+                recent = [v for v in samples if samples[-1][0] - v[0] <= 8]
+                print(json.dumps({'state': 'observed', 'fresh_reports': len(state.readings),
+                    'last_rssi_dbm': samples[-1][1], 'direction': direction(recent)}), flush=True)
+
 
     def added(path, interfaces):
         if 'org.bluez.Device1' in interfaces:
+            previous = len(state.readings)
             state.observe(path, interfaces['org.bluez.Device1'])
+            report(previous)
 
     def changed(interface, properties, invalidated, path=None):
         if interface == 'org.bluez.Device1':
+            previous = len(state.readings)
             state.observe(path, properties)
+            report(previous)
 
     receivers = [
         bus.add_signal_receiver(added, signal_name='InterfacesAdded', dbus_interface='org.freedesktop.DBus.ObjectManager', bus_name='org.bluez'),
@@ -71,13 +100,15 @@ def probe(target, seconds):
             for receiver in receivers:
                 receiver.remove()
     return {'state': 'observed' if state.readings else 'not_observed', 'fresh_reports': len(state.readings),
-            'last_rssi_dbm': state.readings[-1] if state.readings else None}
+            'last_rssi_dbm': state.readings[-1] if state.readings else None,
+            'direction': direction([v for v in samples if time.monotonic() - v[0] <= 8])}
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--uuid', required=True, help='Your own test advertiser service UUID (128-bit)')
     p.add_argument('--seconds', type=float, default=6.0)
+    p.add_argument('--live', action='store_true', help='Show diagnostic fresh events')
     a = p.parse_args(argv)
     try:
         target = str(uuid.UUID(a.uuid))
@@ -86,7 +117,7 @@ def main(argv=None):
     if not 2 <= a.seconds <= 30:
         p.error('--seconds must be 2–30')
     try:
-        print(json.dumps(probe(target, a.seconds)), flush=True)
+        print(json.dumps(probe(target, a.seconds, a.live)), flush=True)
     except Exception as e:
         print(json.dumps({'state': 'error', 'reason': str(e)}), flush=True)
         return 1

@@ -14,20 +14,21 @@ jobs:
       - name: Test without hardware or a real login session
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-dbus python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth
+          sudo apt-get install -y dpkg-dev python3-dbus python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth
           /usr/bin/python3 -m unittest discover -s tests -v
           xvfb-run -a /usr/bin/python3 -c 'from bluetooth_login_gui import App, Adw; a=Adw.Application(application_id="com.github.mrengineer.BluetoothLogin.Test"); a.register(None); w=Adw.ApplicationWindow(application=a); c=App(w); assert c.process is None; c.close(); w.destroy()'
       - name: Package user-local installer
         run: |
           version=$(cat VERSION)
           mkdir -p "dist/bluetooth_login-$version"
-          cp README.md VERSION bluetooth_login.py beacon_probe.py bluetooth_login_gui.py install.sh uninstall.sh icon.svg "dist/bluetooth_login-$version/"
+          cp README.md VERSION bluetooth_login.py beacon_probe.py bluetooth_login_gui.py install.sh uninstall.sh build-deb.sh icon.svg "dist/bluetooth_login-$version/"
           tar -czf "dist/bluetooth_login-$version.tar.gz" -C dist "bluetooth_login-$version"
-          (cd dist && sha256sum "bluetooth_login-$version.tar.gz" > "bluetooth_login-$version.tar.gz.sha256")
+          sh build-deb.sh
+          (cd dist && sha256sum "bluetooth_login-$version.tar.gz" "bluetooth-login_${version}_all.deb" > "bluetooth_login-$version.tar.gz.sha256")
       - name: Publish version if not already released
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=$(cat VERSION)
           if gh release view "v$version" >/dev/null 2>&1; then echo 'Version already published'; exit 0; fi
-          gh release create "v$version" "dist/bluetooth_login-$version.tar.gz" "dist/bluetooth_login-$version.tar.gz.sha256" --target "$GITHUB_SHA" --title "Bluetooth Login v$version" --notes 'User-local GUI, BLE beacon observation and optional departure screen lock. No automatic unlock or authentication changes.'
+          gh release create "v$version" "dist/bluetooth_login-$version.tar.gz" "dist/bluetooth_login-$version.tar.gz.sha256" "dist/bluetooth-login_${version}_all.deb" --target "$GITHUB_SHA" --title "Bluetooth Login v$version" --notes 'User-local GUI, BLE beacon observation and optional departure screen lock. No automatic unlock or authentication changes.'

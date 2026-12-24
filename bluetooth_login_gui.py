@@ -14,10 +14,10 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 from gi.repository import Adw, Gio, GLib, Gtk
-from bluetooth_login import ADDRESS, valid_local_session
+from bluetooth_login import ADDRESS, valid_local_session, ANSI
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 MODES = ('BLE-маяк • диагностика', 'Спаренное устройство')
 MARKER = 'X-Bluetooth-Login-Owned=true'
 
@@ -41,7 +41,7 @@ def make_command(mode, ident, grace, active_lock, session):
     if mode in (MODES[0], 'BLE маяк (тест)'):
         if active_lock:
             raise ValueError('Блокировка по BLE-маяку пока отключена: сначала проверяем устойчивость.')
-        return [sys.executable, str(ROOT / 'beacon_probe.py'), '--uuid', str(uuid.UUID(ident)), '--seconds', '6']
+        return [sys.executable, str(ROOT / 'beacon_probe.py'), '--uuid', str(uuid.UUID(ident)), '--seconds', '30', '--live']
     if not ADDRESS.fullmatch(ident):
         raise ValueError('Введите адрес спаренного Bluetooth-устройства.')
     if not 5 <= grace <= 300:
@@ -52,6 +52,26 @@ def make_command(mode, ident, grace, active_lock, session):
             raise ValueError('Не найден ваш локальный графический сеанс.')
         cmd += ['--lock', '--session', session]
     return cmd
+
+
+def parse_paired_devices(output):
+    devices = {}
+    for line in ANSI.sub('', output).splitlines():
+        parts = line.strip().split(maxsplit=2)
+        if len(parts) == 3 and parts[0] == 'Device' and ADDRESS.fullmatch(parts[1]):
+            devices[parts[1].upper()] = parts[2]
+    return sorted(devices.items(), key=lambda item: (item[1].casefold(), item[0]))
+
+
+def paired_devices():
+    try:
+        result = subprocess.run(['bluetoothctl', 'devices', 'Paired'],
+                                capture_output=True, text=True, timeout=4, check=False)
+        if result.returncode == 0:
+            return parse_paired_devices(result.stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return []
 
 
 def autostart_path(config_home=None):
@@ -74,7 +94,7 @@ def set_autostart(enabled, config_home=None, launcher=None):
     if not enabled:
         if owned_entry(path): path.unlink()
         return
-    executable = Path(launcher or Path.home() / '.local/bin/bluetooth-login')
+    executable = Path(launcher or (Path.home() / '.local/bin/bluetooth-login' if (Path.home() / '.local/bin/bluetooth-login').is_file() else '/usr/bin/bluetooth-login'))
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError('Сначала установите программу для текущего пользователя.')
     quoted = '"' + str(executable).replace('\\', '\\\\').replace('"', '\\"') + '"'
@@ -129,6 +149,13 @@ class App:
         group.add(self.mode)
         self.ident = Gtk.Entry(placeholder_text='xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx', hexpand=True)
         self.ident_row = row_with_widget(group, 'Идентификатор', 'Service UUID вашего BLE-маяка', self.ident)
+        self.devices = []
+        self.device_pick = Adw.ComboRow(title='Спаренное устройство')
+        group.add(self.device_pick)
+        self.refresh_button = Gtk.Button(icon_name='view-refresh-symbolic', tooltip_text='Обновить список спаренных устройств')
+        self.refresh_button.set_valign(Gtk.Align.CENTER)
+        self.refresh_button.connect('clicked', self.refresh_devices)
+        self.device_pick.add_suffix(self.refresh_button)
         self.grace = Gtk.SpinButton.new_with_range(5, 300, 1);self.grace.set_value(20)
         self.grace_row = row_with_widget(group, 'Задержка ухода, с', 'Не реагировать на краткий разрыв связи', self.grace)
         behavior = Adw.PreferencesGroup(title='Поведение')
@@ -153,10 +180,24 @@ class App:
     def mode_name(self):
         return MODES[self.mode.get_selected()]
 
+    def refresh_devices(self, *_):
+        selected = self.device_pick.get_selected()
+        previous = self.devices[selected][0] if selected < len(self.devices) else None
+        self.devices = paired_devices()
+        labels = [f'{name} · {address[-5:]}' for address, name in self.devices]
+        self.device_pick.set_model(Gtk.StringList.new(labels or ['Нет спаренных устройств']))
+        if previous:
+            for i, (address, _) in enumerate(self.devices):
+                if address == previous:
+                    self.device_pick.set_selected(i)
+                    break
+        self.device_pick.set_subtitle('Выберите устройство по имени' if self.devices else 'Сначала спарьте его в настройках Ubuntu')
+
     def update_mode(self, *_):
         beacon = self.mode_name() == MODES[0]
-        self.ident_row.set_subtitle('Service UUID вашего BLE-маяка' if beacon else 'Bluetooth-адрес уже спаренного устройства')
-        self.ident.set_placeholder_text('xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx' if beacon else 'AA:BB:CC:DD:EE:FF')
+        self.ident_row.set_visible(beacon)
+        self.device_pick.set_visible(not beacon)
+        if not beacon: self.refresh_devices()
         if beacon: self.active_lock.set_active(False)
         self.active_lock.set_sensitive(not beacon)
         self.grace.set_sensitive(not beacon)
@@ -178,7 +219,13 @@ class App:
         mode = self.mode_name()
         locking = self.active_lock.get_active()
         try:
-            cmd = make_command(mode, self.ident.get_text().strip(), self.grace.get_value(), locking, resolve_session() if locking else '')
+            ident = self.ident.get_text().strip()
+            if mode != MODES[0]:
+                i = self.device_pick.get_selected()
+                if i >= len(self.devices):
+                    raise ValueError('Выберите спаренное устройство в списке.')
+                ident = self.devices[i][0]
+            cmd = make_command(mode, ident, self.grace.get_value(), locking, resolve_session() if locking else '')
         except ValueError as exc:
             self.status.set_label(str(exc)); return
         if locking:
@@ -215,7 +262,8 @@ class App:
                     try:
                         result = json.loads(value)
                         if result['state'] == 'observed':
-                            self.status.set_label(f"Маяк обнаружен · {result['fresh_reports']} свежих событий")
+                            trend = {'approaching': 'приближение', 'departing': 'удаление', 'stable': 'стабильно', 'insufficient': 'мало измерений'}.get(result.get('direction'), 'мало измерений')
+                            self.status.set_label(f"Маяк обнаружен · {result['fresh_reports']} свежих событий · {trend}")
                             self.rssi.set_label(f"RSSI {result['last_rssi_dbm']} dBm")
                         elif result['state'] == 'not_observed': self.status.set_label('Нет свежих сообщений за окно проверки')
                         else: self.status.set_label('Ошибка: ' + result.get('reason', ''))
